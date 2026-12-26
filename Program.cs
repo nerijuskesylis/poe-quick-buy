@@ -150,6 +150,22 @@ namespace PoeQuickBuy
         }
     }
 
+    // Off-screen host for the worker browser. It must never take focus, or the main window and the
+    // game would flash inactive every time the page loads.
+    class HiddenHost : Form
+    {
+        protected override CreateParams CreateParams
+        {
+            get { var cp = base.CreateParams; cp.ExStyle |= 0x08000000 /*NOACTIVATE*/ | 0x80 /*TOOLWINDOW*/; return cp; }
+        }
+        protected override bool ShowWithoutActivation => true;
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x21 /*WM_MOUSEACTIVATE*/) { m.Result = (IntPtr)3; return; }
+            base.WndProc(ref m);
+        }
+    }
+
     static class Paths
     {
         public static string Roaming => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PoeQuickBuy");
@@ -170,6 +186,7 @@ namespace PoeQuickBuy
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
         static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
 
         void RefreshOverlays()
         {
@@ -223,9 +240,12 @@ namespace PoeQuickBuy
             if (overlayOnlyInGame.Checked)
             {
                 var fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero) return;   // focus is changing hands: keep the current state
                 var sb = new StringBuilder(64);
                 GetClassName(fg, sb, sb.Capacity);
-                show = sb.ToString() == "POEWindowClass" || fg == Handle;
+                GetWindowThreadProcessId(fg, out uint pid);
+                // Any window of this app (main form, overlays, tooltips, login) counts as "in game" too.
+                show = sb.ToString() == "POEWindowClass" || pid == (uint)Environment.ProcessId;
             }
             if (show == !overlaysHidden) return;
             overlaysHidden = !show;
@@ -241,7 +261,7 @@ namespace PoeQuickBuy
         // The worker browser lives in an off-screen window with a normal desktop size, so the trade page
         // lays out and renders its buttons exactly as it does for a person.
         readonly WebView2 worker = new() { Dock = DockStyle.Fill };
-        readonly Form workerHost = new()
+        readonly Form workerHost = new HiddenHost()
         {
             FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
             Location = new Point(-5000, -5000), Size = new Size(1280, 900), Text = "PoE Quick Buy worker"
