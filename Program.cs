@@ -276,7 +276,7 @@ namespace PoeQuickBuy
 
         public MainForm()
         {
-            Text = "PoE Quick Buy";
+            Text = $"PoE Quick Buy v{CurrentVersion.Major}.{CurrentVersion.Minor}";
             Size = new Size(820, 420);
             MinimumSize = new Size(480, 300);
             Font = new Font("Segoe UI", 9f);
@@ -310,6 +310,9 @@ namespace PoeQuickBuy
             bar.Controls.Add(onTop);
             bar.Controls.Add(overlayOnlyInGame);
             bar.Controls.Add(loginState);
+            updateBtn.Click += async (s, e) => await ApplyUpdate();
+            bar.Controls.Add(updateBtn);
+            Shown += async (s, e) => await CheckForUpdate();
             overlayOnlyInGame.CheckedChanged += (s, e) => SaveData();
             overlayTimer.Tick += (s, e) => OverlayVisibilityTick();
             overlayTimer.Start();
@@ -322,12 +325,125 @@ namespace PoeQuickBuy
             Controls.Add(bar);
             Controls.Add(top);
             workerHost.Controls.Add(worker);
-            FormClosed += (s, e) => workerHost.Close();
+            FormClosed += (s, e) => { tray.Visible = false; tray.Dispose(); workerHost.Close(); };
+            SetupTray();
 
             LoadData();
             onTop.CheckedChanged += (s, e) => { TopMost = onTop.Checked; SaveData(); };
             SetStatus("Paleidžiama naršyklė...", Color.DimGray);
             Shown += async (s, e) => await InitBrowser();
+        }
+
+        // The X button hides the window to the notification area (next to the clock); the overlays and the
+        // buying keep working. "Išeiti" in the tray menu really quits.
+        readonly NotifyIcon tray = new();
+        bool reallyExit, trayTipShown;
+
+        void SetupTray()
+        {
+            Icon appIcon = null;
+            try { appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            tray.Icon = appIcon ?? SystemIcons.Application;
+            if (appIcon != null) Icon = appIcon;
+            tray.Text = "PoE Quick Buy";
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("Atidaryti", null, (s, e) => RestoreFromTray());
+            menu.Items.Add("Išeiti", null, (s, e) => { reallyExit = true; Close(); });
+            tray.ContextMenuStrip = menu;
+            tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) RestoreFromTray(); };
+            tray.Visible = true;
+            FormClosing += (s, e) =>
+            {
+                if (reallyExit || e.CloseReason != CloseReason.UserClosing) return;
+                e.Cancel = true;
+                Hide();
+                if (!trayTipShown)
+                {
+                    trayTipShown = true;
+                    tray.ShowBalloonTip(4000, "PoE Quick Buy veikia fone",
+                        "Atidaryti – spustelk ikoną prie laikrodžio. Išjungti – dešiniu pelės klavišu → Išeiti.", ToolTipIcon.Info);
+                }
+            };
+        }
+
+        // ---- Self-update from GitHub releases ----
+        const string ReleaseApi = "https://api.github.com/repos/nerijuskesylis/poe-quick-buy/releases/latest";
+        readonly Button updateBtn = new() { AutoSize = true, Visible = false, BackColor = Color.FromArgb(255, 220, 120), Margin = new Padding(8, 3, 3, 3) };
+        string updateUrl, updateTag;
+
+        static Version CurrentVersion => typeof(Program).Assembly.GetName().Version ?? new Version(0, 0);
+
+        static Version ParseTag(string tag)
+        {
+            var m = Regex.Match(tag ?? "", @"(\d+)(?:\.(\d+))?(?:\.(\d+))?");
+            if (!m.Success) return null;
+            int P(int i) => m.Groups[i].Success ? int.Parse(m.Groups[i].Value) : 0;
+            return new Version(P(1), P(2), P(3));
+        }
+
+        async Task CheckForUpdate()
+        {
+            try
+            {
+                // Remove the previous exe left behind by the last update.
+                try { var old = Application.ExecutablePath + ".old"; if (File.Exists(old)) File.Delete(old); } catch { }
+                using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+                http.DefaultRequestHeaders.UserAgent.ParseAdd("PoeQuickBuy-updater");
+                using var doc = JsonDocument.Parse(await http.GetStringAsync(ReleaseApi));
+                string tag = doc.RootElement.GetProperty("tag_name").GetString();
+                var latest = ParseTag(tag);
+                var cur = CurrentVersion;
+                if (latest == null || latest <= new Version(cur.Major, cur.Minor, Math.Max(cur.Build, 0))) return;
+                foreach (var a in doc.RootElement.GetProperty("assets").EnumerateArray())
+                    if (a.GetProperty("name").GetString().EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        updateUrl = a.GetProperty("browser_download_url").GetString();
+                if (updateUrl == null) return;
+                updateTag = tag;
+                updateBtn.Text = $"Atnaujinti į {tag}";
+                updateBtn.Visible = true;
+                tray.ShowBalloonTip(4000, "PoE Quick Buy", $"Yra nauja versija {tag}. Spausk „Atnaujinti“ programos lange.", ToolTipIcon.Info);
+            }
+            catch { }   // offline or GitHub limit: just no button
+        }
+
+        async Task ApplyUpdate()
+        {
+            if (updateUrl == null) return;
+            if (busy) { SetStatus("Palauk, kol baigsis pirkimas.", Color.DimGray); return; }
+            updateBtn.Enabled = false;
+            SetStatus($"Atsisiunčiu {updateTag}...", Color.DimGray);
+            string exe = Application.ExecutablePath, tmp = exe + ".new", old = exe + ".old";
+            try
+            {
+                using (var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromMinutes(5) })
+                {
+                    http.DefaultRequestHeaders.UserAgent.ParseAdd("PoeQuickBuy-updater");
+                    var bytes = await http.GetByteArrayAsync(updateUrl);
+                    if (bytes.Length < 100_000 || bytes[0] != 'M' || bytes[1] != 'Z') throw new Exception("atsisiųstas failas netinkamas");
+                    await File.WriteAllBytesAsync(tmp, bytes);
+                }
+                // A running exe cannot be overwritten, but it can be renamed: swap the files, start the new one, quit.
+                if (File.Exists(old)) File.Delete(old);
+                File.Move(exe, old);
+                File.Move(tmp, exe);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = true });
+                reallyExit = true;
+                Close();
+            }
+            catch (Exception ex)
+            {
+                try { if (!File.Exists(exe) && File.Exists(old)) File.Move(old, exe); } catch { }
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                SetStatus("Atnaujinti nepavyko: " + ex.Message, Color.Firebrick);
+                updateBtn.Enabled = true;
+            }
+        }
+
+        void RestoreFromTray()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
         }
 
         void SetupGrid()
@@ -577,7 +693,11 @@ namespace PoeQuickBuy
                             c = await RunScript(ClickScript, JsonSerializer.Serialize(new Dictionary<string, object> { ["rid"] = ++requestId, ["index"] = index }));
                         }
                         if (c.ValueKind == JsonValueKind.Undefined) { SetStatus($"{s.Name}: puslapis neatsakė (rezultatų puslapis neužsikrovė).", Color.Firebrick); return; }
-                        if (!c.GetProperty("ok").GetBoolean()) { r = c; break; }
+                        if (!c.GetProperty("ok").GetBoolean())
+                        {
+                            if (c.TryGetProperty("diag", out var dg)) LogNote("nerasta Travel to Hideout: " + dg.GetRawText());
+                            r = c; break;
+                        }
                         string desc = c.GetProperty("desc").GetString();
 
                         var w = await Task.WhenAny(whisperTcs.Task, Task.Delay(8000));
@@ -830,9 +950,22 @@ namespace PoeQuickBuy
     const find = () => [...document.querySelectorAll('button, a')]
       .filter(b => /travel to hideout/i.test(b.textContent || '') && b.offsetParent !== null && !b.disabled);
     let btns = find();
-    for (let t = 0; t < 60 && btns.length <= P.index; t++) { await new Promise(r => setTimeout(r, 250)); btns = find(); }
-    if (btns.length <= P.index)
-      return post({ ok: false, msg: P.index === 0 ? 'Rezultatų puslapyje nerasta „Travel to Hideout“ mygtukų (galbūt nėra instant buyout skelbimų)' : 'Daugiau skelbimų nėra' });
+    for (let t = 0; t < 100 && btns.length <= P.index; t++) { await new Promise(r => setTimeout(r, 250)); btns = find(); }
+    if (btns.length <= P.index) {
+      if (P.index > 0) return post({ ok: false, msg: 'Daugiau skelbimų nėra' });
+      // Say what the hidden page actually shows, so the cause (challenge page, login, language, empty) is visible.
+      const body = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ');
+      const labels = [...document.querySelectorAll('button')].filter(b => b.offsetParent !== null)
+        .map(b => (b.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 12);
+      const rows = document.querySelectorAll('.resultset .row, [data-id]').length;
+      let why = '';
+      if (/verify you are human|just a moment|checking your browser|cloudflare/i.test(body + document.title)) why = 'svetainė rodo „patvirtink, kad esi žmogus“ patikrą – spausk „Atidaryti naršyklėje“ ir praeik ją';
+      else if (/log ?in|sign ?in/i.test(location.pathname)) why = 'puslapis nukreipė į prisijungimą – spausk „Prisijungti“';
+      else if (rows > 0) why = rows + ' skelbimų matau, bet be „Travel to Hideout“ mygtuko (mygtukai: ' + labels.join(' | ') + ')';
+      else why = 'skelbimų sąrašas neužsikrovė';
+      return post({ ok: false, msg: 'Rezultatų puslapyje nerasta „Travel to Hideout“: ' + why,
+        diag: { url: location.href, title: document.title, rows, labels, body: body.slice(0, 600) } });
+    }
     const b = btns[P.index];
     const row = b.closest('[data-id]') || b.closest('.row') || b.parentElement;
     const pick = sel => { const e = row && row.querySelector(sel); return e ? e.innerText.replace(/\s+/g, ' ').trim() : ''; };
