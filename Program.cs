@@ -451,7 +451,9 @@ namespace PoeQuickBuy
             try
             {
                 Directory.CreateDirectory(Paths.BrowserData);
-                env = await CoreWebView2Environment.CreateAsync(null, Paths.BrowserData);
+                // The worker window is off-screen; stop Chromium from pausing its timers as a "background" page.
+                env = await CoreWebView2Environment.CreateAsync(null, Paths.BrowserData, new CoreWebView2EnvironmentOptions(
+                    "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"));
                 workerHost.Show();
                 await worker.EnsureCoreWebView2Async(env);
                 // Watch the site's own "Travel to Hideout" request and keep a copy of the exchange for diagnosis.
@@ -563,11 +565,27 @@ namespace PoeQuickBuy
                         long logPos = ClientLogLength();
                         whisperTcs = new TaskCompletionSource<(int, string)>();
                         var c = await RunScript(ClickScript, JsonSerializer.Serialize(new Dictionary<string, object> { ["rid"] = ++requestId, ["index"] = index }));
-                        if (c.ValueKind == JsonValueKind.Undefined) { SetStatus($"{s.Name}: puslapis neatsakė.", Color.Firebrick); return; }
+                        if (c.ValueKind == JsonValueKind.Undefined)
+                        {
+                            // The page was probably still loading and replaced the script's context. Reload once and retry.
+                            SetStatus($"{s.Name}: puslapis neatsakė, kraunu iš naujo...", Color.DimGray);
+                            navDone = new TaskCompletionSource<bool>();
+                            worker.CoreWebView2.Navigate($"{SiteUrl}/trade2/search/poe2/{Uri.EscapeDataString(league)}/{searchId}");
+                            await Task.WhenAny(navDone.Task, Task.Delay(20000));
+                            await Task.Delay(1000);
+                            whisperTcs = new TaskCompletionSource<(int, string)>();
+                            c = await RunScript(ClickScript, JsonSerializer.Serialize(new Dictionary<string, object> { ["rid"] = ++requestId, ["index"] = index }));
+                        }
+                        if (c.ValueKind == JsonValueKind.Undefined) { SetStatus($"{s.Name}: puslapis neatsakė (rezultatų puslapis neužsikrovė).", Color.Firebrick); return; }
                         if (!c.GetProperty("ok").GetBoolean()) { r = c; break; }
                         string desc = c.GetProperty("desc").GetString();
 
                         var w = await Task.WhenAny(whisperTcs.Task, Task.Delay(8000));
+                        if (w != whisperTcs.Task && logPos >= 0 && await WaitForInstanceChange(logPos, 1000))
+                        {
+                            SetStatus($"{s.Name}: Nukeliavau: {desc}", Color.DarkGreen);
+                            return;
+                        }
                         if (w != whisperTcs.Task)
                         {
                             SetStatus($"{s.Name}: paspaudžiau mygtuką, bet svetainė užklausos nesiuntė. {desc}", Color.Firebrick);
@@ -958,7 +976,22 @@ namespace PoeQuickBuy
                 if (e.Request.Uri.IndexOf("/api/trade2/whisper", StringComparison.OrdinalIgnoreCase) < 0) return;
                 string req = "", body = "";
                 try { if (e.Request.Content != null) using (var sr = new StreamReader(e.Request.Content)) req = await sr.ReadToEndAsync(); } catch { }
-                try { var st = await e.Response.GetContentAsync(); if (st != null) using (var sr = new StreamReader(st)) body = await sr.ReadToEndAsync(); } catch (Exception ex) { body = "(nepavyko perskaityti: " + ex.Message + ")"; }
+                int code = e.Response.StatusCode;
+                // Report success/404 at once: GetContentAsync can hang for a long time before failing,
+                // which used to hold the app at "spaudžiu..." while the game had already travelled.
+                bool early = (code >= 200 && code < 300) || code == 404;
+                if (early) onResult?.Invoke(code, "");
+                try
+                {
+                    var contentTask = e.Response.GetContentAsync();
+                    if (await Task.WhenAny(contentTask, Task.Delay(3000)) == contentTask)
+                    {
+                        var st = await contentTask;
+                        if (st != null) using (var sr = new StreamReader(st)) body = await sr.ReadToEndAsync();
+                    }
+                    else body = "(atsakymo turinys neatėjo per 3 s)";
+                }
+                catch (Exception ex) { body = "(nepavyko perskaityti: " + ex.Message + ")"; }
                 try
                 {
                     Directory.CreateDirectory(Paths.Local);
@@ -966,7 +999,7 @@ namespace PoeQuickBuy
                         $"--- {DateTime.Now:yyyy-MM-dd HH:mm:ss} [{tag}]\n{e.Request.Method} {e.Request.Uri}\nrequest: {req}\nstatus: {e.Response.StatusCode} {e.Response.ReasonPhrase}\nresponse: {body}\n");
                 }
                 catch { }
-                onResult?.Invoke(e.Response.StatusCode, body);
+                if (!early) onResult?.Invoke(code, body);
             };
         }
     }
