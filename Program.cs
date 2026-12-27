@@ -607,6 +607,17 @@ namespace PoeQuickBuy
                     }
                     catch { }
                 };
+                // The hidden page only needs its DOM and scripts: skip item pictures, fonts and media so the
+                // results list (and its "Travel to Hideout" buttons) appears much sooner.
+                worker.CoreWebView2.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.Image);
+                worker.CoreWebView2.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.Font);
+                worker.CoreWebView2.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.Media);
+                worker.CoreWebView2.WebResourceRequested += (s, e) =>
+                {
+                    try { e.Response = env.CreateWebResourceResponse(null, 204, "No Content", ""); } catch { }
+                };
+                // Continue as soon as the DOM is ready instead of waiting for every resource of the page.
+                worker.CoreWebView2.DOMContentLoaded += (s, e) => navDone?.TrySetResult(true);
                 worker.CoreWebView2.NavigationCompleted += (s, e) => navDone?.TrySetResult(e.IsSuccess);
                 await GoToTrade();
                 ready = true;
@@ -663,6 +674,9 @@ namespace PoeQuickBuy
             busy = true;
             grid.Enabled = false;
             SetStatus($"{s.Name}: ieškau pigiausio...", Color.DimGray);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var timing = new StringBuilder();
+            void Mark(string what) => timing.Append($"{what} {sw.ElapsedMilliseconds} ms; ");
             try
             {
                 var src = worker.CoreWebView2.Source ?? "";
@@ -682,6 +696,7 @@ namespace PoeQuickBuy
 
                 // Phase 1: run the search from the trade page to get a search id sorted by price.
                 var r = await RunScript(SearchScript, paramsJson);
+                Mark("paieška");
                 if (r.ValueKind == JsonValueKind.Undefined) { SetStatus($"{s.Name}: neatsakė per 30 s.", Color.Firebrick); return; }
 
                 if (r.GetProperty("ok").GetBoolean())
@@ -693,6 +708,7 @@ namespace PoeQuickBuy
                     navDone = new TaskCompletionSource<bool>();
                     worker.CoreWebView2.Navigate($"{SiteUrl}/trade2/search/poe2/{Uri.EscapeDataString(league)}/{searchId}");
                     await Task.WhenAny(navDone.Task, Task.Delay(20000));
+                    Mark("puslapis");
 
                     // Press the site's own "Travel to Hideout" button on the cheapest row. If that seller's item
                     // is already gone, move to the next row (up to 5).
@@ -721,6 +737,7 @@ namespace PoeQuickBuy
                             r = c; break;
                         }
                         string desc = c.GetProperty("desc").GetString();
+                        Mark($"paspausta({index + 1})");
 
                         var w = await Task.WhenAny(whisperTcs.Task, Task.Delay(8000));
                         if (w != whisperTcs.Task && logPos >= 0 && await WaitForInstanceChange(logPos, 1000))
@@ -734,6 +751,7 @@ namespace PoeQuickBuy
                             return;
                         }
                         var (code, body) = whisperTcs.Task.Result;
+                        Mark($"atsakymas {code}");
                         if (code >= 200 && code < 300)
                         {
                             // The site only starts the trip; whether the game actually got there shows up in
@@ -786,6 +804,8 @@ namespace PoeQuickBuy
             }
             finally
             {
+                Mark("pabaiga");
+                LogNote($"{s.Name} laikai: {timing}");
                 await Task.Delay(1500);   // small cooldown, keeps well inside the trade API rate limits
                 busy = false;
                 grid.Enabled = true;
