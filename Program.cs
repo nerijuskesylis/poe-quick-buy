@@ -327,6 +327,9 @@ namespace PoeQuickBuy
             updateBtn.Click += async (s, e) => await ApplyUpdate();
             bar.Controls.Add(updateBtn);
             Shown += async (s, e) => await CheckForUpdate();
+            // Keep checking while the app stays open (every 30 min; GitHub allows 60 unauthenticated calls an hour).
+            updateTimer.Tick += async (s, e) => await CheckForUpdate();
+            updateTimer.Start();
             overlayOnlyInGame.CheckedChanged += (s, e) => SaveData();
             overlayTimer.Tick += (s, e) => OverlayVisibilityTick();
             overlayTimer.Start();
@@ -365,6 +368,7 @@ namespace PoeQuickBuy
             menu.Items.Add("Išeiti", null, (s, e) => { reallyExit = true; Close(); });
             tray.ContextMenuStrip = menu;
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) RestoreFromTray(); };
+            tray.BalloonTipClicked += (s, e) => RestoreFromTray();
             tray.Visible = true;
             FormClosing += (s, e) =>
             {
@@ -384,6 +388,7 @@ namespace PoeQuickBuy
         const string ReleaseApi = "https://api.github.com/repos/nerijuskesylis/poe-quick-buy/releases/latest";
         readonly Button updateBtn = new() { AutoSize = true, Visible = false, BackColor = Color.FromArgb(255, 220, 120), Margin = new Padding(8, 3, 3, 3) };
         string updateUrl, updateTag;
+        readonly System.Windows.Forms.Timer updateTimer = new() { Interval = 30 * 60 * 1000 };
 
         static Version CurrentVersion => typeof(Program).Assembly.GetName().Version ?? new Version(0, 0);
 
@@ -408,10 +413,13 @@ namespace PoeQuickBuy
                 var latest = ParseTag(tag);
                 var cur = CurrentVersion;
                 if (latest == null || latest <= new Version(cur.Major, cur.Minor, Math.Max(cur.Build, 0))) return;
+                if (tag == updateTag) return;   // already offered this version
+                string url = null;
                 foreach (var a in doc.RootElement.GetProperty("assets").EnumerateArray())
                     if (a.GetProperty("name").GetString().EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                        updateUrl = a.GetProperty("browser_download_url").GetString();
-                if (updateUrl == null) return;
+                        url = a.GetProperty("browser_download_url").GetString();
+                if (url == null) return;
+                updateUrl = url;
                 updateTag = tag;
                 updateBtn.Text = $"Atnaujinti į {tag}";
                 updateBtn.Visible = true;
