@@ -731,6 +731,11 @@ namespace PoeQuickBuy
                             c = await RunScript(ClickScript, JsonSerializer.Serialize(new Dictionary<string, object> { ["rid"] = ++requestId, ["index"] = index }));
                         }
                         if (c.ValueKind == JsonValueKind.Undefined) { SetStatus($"{s.Name}: puslapis neatsakė (rezultatų puslapis neužsikrovė).", Color.Firebrick); return; }
+                        if (!c.GetProperty("ok").GetBoolean() && index > 0)
+                        {
+                            SetStatus($"{s.Name}: visi {index} rasti pigiausi skelbimai jau nupirkti arba „in demand“ (parduoti: {gone}, nepavyko nukeliauti: {failed}). Pabandyk po minutės.", Color.Firebrick);
+                            return;
+                        }
                         if (!c.GetProperty("ok").GetBoolean())
                         {
                             if (c.TryGetProperty("diag", out var dg)) LogNote("nerasta Travel to Hideout: " + dg.GetRawText());
@@ -990,10 +995,13 @@ namespace PoeQuickBuy
   const post = o => window.chrome.webview.postMessage(JSON.stringify(Object.assign({ rid: P.rid }, o)));
   try {
     const find = () => [...document.querySelectorAll('button, a')]
-      .filter(b => /travel to hideout/i.test(b.textContent || '') && b.offsetParent !== null && !b.disabled);
+      .filter(b => /travel to hideout/i.test(b.textContent || '') && b.offsetParent !== null && !b.disabled && !b.hasAttribute('data-qb-tried'));
+    // Buttons of listings already tried are skipped (the site may hide or change them after a failed travel).
+    // The first attempt waits for the page to load; later ones only briefly, the list is already there.
     let btns = find();
-    for (let t = 0; t < 100 && btns.length <= P.index; t++) { await new Promise(r => setTimeout(r, 250)); btns = find(); }
-    if (btns.length <= P.index) {
+    const tries = P.index > 0 ? 12 : 100;
+    for (let t = 0; t < tries && btns.length === 0; t++) { await new Promise(r => setTimeout(r, 250)); btns = find(); }
+    if (btns.length === 0) {
       if (P.index > 0) return post({ ok: false, msg: 'Daugiau skelbimų nėra' });
       // Say what the hidden page actually shows, so the cause (challenge page, login, language, empty) is visible.
       const body = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ');
@@ -1008,7 +1016,8 @@ namespace PoeQuickBuy
       return post({ ok: false, msg: 'Rezultatų puslapyje nerasta „Travel to Hideout“: ' + why,
         diag: { url: location.href, title: document.title, rows, labels, body: body.slice(0, 600) } });
     }
-    const b = btns[P.index];
+    const b = btns[0];
+    b.setAttribute('data-qb-tried', '1');
     const row = b.closest('[data-id]') || b.closest('.row') || b.parentElement;
     const pick = sel => { const e = row && row.querySelector(sel); return e ? e.innerText.replace(/\s+/g, ' ').trim() : ''; };
     const name = pick('.itemName') || pick('.itemHeader') || pick('[class*=""itemName""]') || pick('[class*=""typeLine""]');
