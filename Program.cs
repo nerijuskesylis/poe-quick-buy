@@ -224,8 +224,8 @@ namespace PoeQuickBuy
 
         async Task BuyFromOverlay(OverlayButton ov)
         {
-            if (busy) return;
-            ov.SetState(Color.Orange, "Perku...");
+            if (busy) { StopBuy(); return; }
+            ov.SetState(Color.Orange, "Perku... (spausk dar kartą – stabdyti)");
             await Buy(ov.Search);
             bool ok = status.ForeColor == Color.DarkGreen;
             ov.SetState(ok ? Color.LimeGreen : Color.Red, status.Text);
@@ -269,7 +269,14 @@ namespace PoeQuickBuy
         TaskCompletionSource<(int status, string body)> whisperTcs;
 
         CoreWebView2Environment env;
-        bool ready, busy;
+        bool ready, busy, stopBuy;
+
+        void StopBuy()
+        {
+            if (!busy) return;
+            stopBuy = true;
+            SetStatus("Stabdau po šio bandymo...", Color.DimGray);
+        }
         int requestId;
         TaskCompletionSource<JsonElement> pending;
         TaskCompletionSource<bool> navDone;
@@ -662,17 +669,19 @@ namespace PoeQuickBuy
             await RefreshLoginState();
         }
 
+        const int MaxBuyRounds = 30;
+
         async Task Buy(SavedSearch s)
         {
             if (!ready) { SetStatus("Naršyklė dar kraunasi, palauk.", Color.DimGray); return; }
-            if (busy) return;   // one click = one travel
+            if (busy) { StopBuy(); return; }   // a second click while buying = stop
             if (!TryParseUrl(s.Url, out string league, out string id))
             {
                 SetStatus("Bloga nuoroda šiai paieškai.", Color.Firebrick);
                 return;
             }
             busy = true;
-            grid.Enabled = false;
+            stopBuy = false;
             SetStatus($"{s.Name}: ieškau pigiausio...", Color.DimGray);
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var timing = new StringBuilder();
@@ -682,117 +691,145 @@ namespace PoeQuickBuy
                 var src = worker.CoreWebView2.Source ?? "";
                 if (!src.StartsWith(SiteUrl, StringComparison.OrdinalIgnoreCase)) await GoToTrade();
 
-                string queryJson = DecodeQuery(id);
-                var prm = new Dictionary<string, object>
+                var tried = new List<string>();
+                int totalGone = 0, totalFailed = 0;
+                JsonElement r = default;
+                for (int round = 1; ; round++)
                 {
-                    ["rid"] = ++requestId,
-                    ["league"] = league,
-                    ["max"] = s.MaxPrice,
-                    ["pageUrl"] = s.Url,
-                };
-                string paramsJson = JsonSerializer.Serialize(prm);
-                // Insert the decoded query as raw JSON (or null so the script reads it from the page).
-                paramsJson = paramsJson.TrimEnd('}') + ",\"query\":" + (queryJson ?? "null") + "}";
-
-                // Phase 1: run the search from the trade page to get a search id sorted by price.
-                var r = await RunScript(SearchScript, paramsJson);
-                Mark("paieška");
-                if (r.ValueKind == JsonValueKind.Undefined) { SetStatus($"{s.Name}: neatsakė per 30 s.", Color.Firebrick); return; }
-
-                if (r.GetProperty("ok").GetBoolean())
-                {
-                    // Phase 2: the server only accepts "Travel to Hideout" from a loaded results page,
-                    // so open that page (hidden) and travel from there, like the site's own button.
-                    string searchId = r.GetProperty("id").GetString();
-                    SetStatus($"{s.Name}: atidarau rezultatų puslapį...", Color.DimGray);
-                    navDone = new TaskCompletionSource<bool>();
-                    worker.CoreWebView2.Navigate($"{SiteUrl}/trade2/search/poe2/{Uri.EscapeDataString(league)}/{searchId}");
-                    await Task.WhenAny(navDone.Task, Task.Delay(20000));
-                    Mark("puslapis");
-
-                    // Press the site's own "Travel to Hideout" button on the cheapest row. If that seller's item
-                    // is already gone, move to the next row (up to 5).
-                    int gone = 0, failed = 0;
-                    for (int index = 0; index < 5; index++)
+                    string roundTxt = round > 1 ? $" [paieška {round}]" : "";
+                    string queryJson = DecodeQuery(id);
+                    var prm = new Dictionary<string, object>
                     {
-                        SetStatus($"{s.Name}: spaudžiu „Travel to Hideout“ ({index + 1})...", Color.DimGray);
-                        long logPos = ClientLogLength();
-                        whisperTcs = new TaskCompletionSource<(int, string)>();
-                        var c = await RunScript(ClickScript, JsonSerializer.Serialize(new Dictionary<string, object> { ["rid"] = ++requestId, ["index"] = index }));
-                        if (c.ValueKind == JsonValueKind.Undefined)
-                        {
-                            // The page was probably still loading and replaced the script's context. Reload once and retry.
-                            SetStatus($"{s.Name}: puslapis neatsakė, kraunu iš naujo...", Color.DimGray);
-                            navDone = new TaskCompletionSource<bool>();
-                            worker.CoreWebView2.Navigate($"{SiteUrl}/trade2/search/poe2/{Uri.EscapeDataString(league)}/{searchId}");
-                            await Task.WhenAny(navDone.Task, Task.Delay(20000));
-                            await Task.Delay(1000);
-                            whisperTcs = new TaskCompletionSource<(int, string)>();
-                            c = await RunScript(ClickScript, JsonSerializer.Serialize(new Dictionary<string, object> { ["rid"] = ++requestId, ["index"] = index }));
-                        }
-                        if (c.ValueKind == JsonValueKind.Undefined) { SetStatus($"{s.Name}: puslapis neatsakė (rezultatų puslapis neužsikrovė).", Color.Firebrick); return; }
-                        if (!c.GetProperty("ok").GetBoolean() && index > 0)
-                        {
-                            SetStatus($"{s.Name}: visi {index} rasti pigiausi skelbimai jau nupirkti arba „in demand“ (parduoti: {gone}, nepavyko nukeliauti: {failed}). Pabandyk po minutės.", Color.Firebrick);
-                            return;
-                        }
-                        if (!c.GetProperty("ok").GetBoolean())
-                        {
-                            if (c.TryGetProperty("diag", out var dg)) LogNote("nerasta Travel to Hideout: " + dg.GetRawText());
-                            r = c; break;
-                        }
-                        string desc = c.GetProperty("desc").GetString();
-                        Mark($"paspausta({index + 1})");
+                        ["rid"] = ++requestId,
+                        ["league"] = league,
+                        ["max"] = s.MaxPrice,
+                        ["pageUrl"] = s.Url,
+                    };
+                    string paramsJson = JsonSerializer.Serialize(prm);
+                    // Insert the decoded query as raw JSON (or null so the script reads it from the page).
+                    paramsJson = paramsJson.TrimEnd('}') + ",\"query\":" + (queryJson ?? "null") + "}";
 
-                        var w = await Task.WhenAny(whisperTcs.Task, Task.Delay(8000));
-                        if (w != whisperTcs.Task && logPos >= 0 && await WaitForInstanceChange(logPos, 1000))
+                    // Phase 1: run the search from the trade page to get a search id sorted by price.
+                    r = await RunScript(SearchScript, paramsJson);
+                    Mark("paieška");
+                    if (r.ValueKind == JsonValueKind.Undefined) { SetStatus($"{s.Name}: neatsakė per 30 s.", Color.Firebrick); return; }
+                    bool exhausted = false;
+
+                    if (r.GetProperty("ok").GetBoolean())
+                    {
+                        // Phase 2: the server only accepts "Travel to Hideout" from a loaded results page,
+                        // so open that page (hidden) and travel from there, like the site's own button.
+                        string searchId = r.GetProperty("id").GetString();
+                        SetStatus($"{s.Name}: atidarau rezultatų puslapį...", Color.DimGray);
+                        navDone = new TaskCompletionSource<bool>();
+                        worker.CoreWebView2.Navigate($"{SiteUrl}/trade2/search/poe2/{Uri.EscapeDataString(league)}/{searchId}");
+                        await Task.WhenAny(navDone.Task, Task.Delay(20000));
+                        Mark("puslapis");
+
+                        // Press the site's own "Travel to Hideout" button on the cheapest row. If that seller's item
+                        // is already gone, move to the next row (up to 5).
+                        int gone = 0, failed = 0;
+                        for (int index = 0; index < 5; index++)
                         {
-                            SetStatus($"{s.Name}: Nukeliavau: {desc}", Color.DarkGreen);
-                            return;
-                        }
-                        if (w != whisperTcs.Task)
-                        {
-                            SetStatus($"{s.Name}: paspaudžiau mygtuką, bet svetainė užklausos nesiuntė. {desc}", Color.Firebrick);
-                            return;
-                        }
-                        var (code, body) = whisperTcs.Task.Result;
-                        Mark($"atsakymas {code}");
-                        if (code >= 200 && code < 300)
-                        {
-                            // The site only starts the trip; whether the game actually got there shows up in
-                            // Client.txt as a new instance connection. If none comes, someone else bought it first.
-                            string skipped = (gone + failed) > 0 ? $"  (praleista {gone + failed}: jau nupirkti)" : "";
-                            if (logPos < 0)
+                            if (stopBuy) { exhausted = true; break; }
+                            SetStatus($"{s.Name}: spaudžiu „Travel to Hideout“ ({index + 1}){roundTxt}...", Color.DimGray);
+                            long logPos = ClientLogLength();
+                            whisperTcs = new TaskCompletionSource<(int, string)>();
+                            var c = await RunScript(ClickScript, JsonSerializer.Serialize(new Dictionary<string, object> { ["rid"] = ++requestId, ["index"] = index, ["skip"] = tried }));
+                            if (c.ValueKind == JsonValueKind.Undefined)
                             {
-                                SetStatus($"{s.Name}: Keliauju: {desc}{skipped}  (Client.txt nerastas – kelionės patikrinti negaliu)", Color.DarkGreen);
+                                // The page was probably still loading and replaced the script's context. Reload once and retry.
+                                SetStatus($"{s.Name}: puslapis neatsakė, kraunu iš naujo...", Color.DimGray);
+                                navDone = new TaskCompletionSource<bool>();
+                                worker.CoreWebView2.Navigate($"{SiteUrl}/trade2/search/poe2/{Uri.EscapeDataString(league)}/{searchId}");
+                                await Task.WhenAny(navDone.Task, Task.Delay(20000));
+                                await Task.Delay(1000);
+                                whisperTcs = new TaskCompletionSource<(int, string)>();
+                                c = await RunScript(ClickScript, JsonSerializer.Serialize(new Dictionary<string, object> { ["rid"] = ++requestId, ["index"] = index, ["skip"] = tried }));
+                            }
+                            if (c.ValueKind == JsonValueKind.Undefined) { SetStatus($"{s.Name}: puslapis neatsakė (rezultatų puslapis neužsikrovė).", Color.Firebrick); return; }
+                            if (!c.GetProperty("ok").GetBoolean() && (index > 0 || c.TryGetProperty("allTried", out _)))
+                            {
+                                exhausted = true;
+                                break;
+                            }
+                            if (!c.GetProperty("ok").GetBoolean())
+                            {
+                                if (c.TryGetProperty("diag", out var dg)) LogNote("nerasta Travel to Hideout: " + dg.GetRawText());
+                                r = c; break;
+                            }
+                            string desc = c.GetProperty("desc").GetString();
+                            if (c.TryGetProperty("id", out var lid) && lid.ValueKind == JsonValueKind.String) tried.Add(lid.GetString());
+                            Mark($"paspausta({index + 1})");
+
+                            var w = await Task.WhenAny(whisperTcs.Task, Task.Delay(8000));
+                            if (w != whisperTcs.Task && logPos >= 0 && await WaitForInstanceChange(logPos, 1000))
+                            {
+                                SetStatus($"{s.Name}: Nukeliavau: {desc}", Color.DarkGreen);
                                 return;
                             }
-                            SetStatus($"{s.Name}: žaidimas keliauja, tikrinu ar pavyko...", Color.DimGray);
-                            if (await WaitForInstanceChange(logPos, 4000) || await PressInDemand(s, logPos))
+                            if (w != whisperTcs.Task)
                             {
-                                SetStatus($"{s.Name}: Nukeliavau: {desc}{skipped}", Color.DarkGreen);
+                                SetStatus($"{s.Name}: paspaudžiau mygtuką, bet svetainė užklausos nesiuntė. {desc}", Color.Firebrick);
                                 return;
                             }
-                            failed++;
-                            continue;
-                        }
-                        // 404 = that listing is gone, unless the page says it is "in demand" (then press again).
-                        if (code == 404)
-                        {
-                            if (logPos >= 0 && await PressInDemand(s, logPos))
+                            var (code, body) = whisperTcs.Task.Result;
+                            Mark($"atsakymas {code}");
+                            if (code >= 200 && code < 300)
                             {
+                                // The site only starts the trip; whether the game actually got there shows up in
+                                // Client.txt as a new instance connection. If none comes, someone else bought it first.
                                 string skipped = (gone + failed) > 0 ? $"  (praleista {gone + failed}: jau nupirkti)" : "";
-                                SetStatus($"{s.Name}: Nukeliavau (po „in demand“): {desc}{skipped}", Color.DarkGreen);
-                                return;
+                                if (logPos < 0)
+                                {
+                                    SetStatus($"{s.Name}: Keliauju: {desc}{skipped}  (Client.txt nerastas – kelionės patikrinti negaliu)", Color.DarkGreen);
+                                    return;
+                                }
+                                SetStatus($"{s.Name}: žaidimas keliauja, tikrinu ar pavyko...", Color.DimGray);
+                                if (await WaitForInstanceChange(logPos, 4000) || await PressInDemand(s, logPos))
+                                {
+                                    SetStatus($"{s.Name}: Nukeliavau: {desc}{skipped}", Color.DarkGreen);
+                                    return;
+                                }
+                                failed++;
+                                continue;
                             }
-                            gone++;
-                            await Task.Delay(400);
-                            continue;
+                            // 404 = that listing is gone, unless the page says it is "in demand" (then press again).
+                            if (code == 404)
+                            {
+                                if (logPos >= 0 && await PressInDemand(s, logPos))
+                                {
+                                    string skipped = (gone + failed) > 0 ? $"  (praleista {gone + failed}: jau nupirkti)" : "";
+                                    SetStatus($"{s.Name}: Nukeliavau (po „in demand“): {desc}{skipped}", Color.DarkGreen);
+                                    return;
+                                }
+                                gone++;
+                                await Task.Delay(400);
+                                continue;
+                            }
+                            SetStatus($"{s.Name}: Kelionė: HTTP {code} {Short(body)} | {desc}", Color.Firebrick);
+                            return;
                         }
-                        SetStatus($"{s.Name}: Kelionė: HTTP {code} {Short(body)} | {desc}", Color.Firebrick);
+                        if (gone + failed >= 5) exhausted = true;
+                        totalGone += gone; totalFailed += failed;
+                    }
+                    // Nothing left to try (all sold / in demand, or nothing listed yet): search again until found.
+                    bool nothingFound = r.ValueKind != JsonValueKind.Undefined && !r.GetProperty("ok").GetBoolean()
+                                        && r.TryGetProperty("msg", out var nm) && nm.GetString().StartsWith("Nieko nerasta");
+                    if ((exhausted || nothingFound) && !stopBuy && round < MaxBuyRounds)
+                    {
+                        SetStatus($"{s.Name}: {(exhausted ? "visi pigiausi jau nupirkti" : "nieko nerasta")} – ieškau iš naujo ({round + 1}/{MaxBuyRounds}, spausk dar kartą – stabdyti)...", Color.DimGray);
+                        for (int k = 0; k < 6 && !stopBuy; k++) await Task.Delay(500);   // keeps the search rate low
+                        if (!stopBuy) continue;
+                    }
+                    if (exhausted)
+                    {
+                        SetStatus($"{s.Name}: {(stopBuy ? "sustabdyta" : $"po {round} paieškų nieko nepavyko")} – visi pigiausi skelbimai nupirkti arba „in demand“ (parduoti: {totalGone}, nepavyko nukeliauti: {totalFailed}).", Color.Firebrick);
                         return;
                     }
-                    if (gone + failed >= 5) { SetStatus($"{s.Name}: 5 pigiausi skelbimai jau nupirkti kitų (parduoti: {gone}, nepavyko nukeliauti: {failed}).", Color.Firebrick); return; }
+                    if (stopBuy && nothingFound) { SetStatus($"{s.Name}: sustabdyta – nieko nerasta.", Color.Firebrick); return; }
+                    break;
+
                 }
 
                 bool ok = r.GetProperty("ok").GetBoolean();
@@ -813,7 +850,6 @@ namespace PoeQuickBuy
                 LogNote($"{s.Name} laikai: {timing}");
                 await Task.Delay(1500);   // small cooldown, keeps well inside the trade API rate limits
                 busy = false;
-                grid.Enabled = true;
             }
         }
 
@@ -995,7 +1031,8 @@ namespace PoeQuickBuy
   const post = o => window.chrome.webview.postMessage(JSON.stringify(Object.assign({ rid: P.rid }, o)));
   try {
     const find = () => [...document.querySelectorAll('button, a')]
-      .filter(b => /travel to hideout/i.test(b.textContent || '') && b.offsetParent !== null && !b.disabled && !b.hasAttribute('data-qb-tried'));
+      .filter(b => /travel to hideout/i.test(b.textContent || '') && b.offsetParent !== null && !b.disabled && !b.hasAttribute('data-qb-tried')
+        && !(P.skip || []).includes((b.closest('[data-id]') || { getAttribute: () => '' }).getAttribute('data-id')));
     // Buttons of listings already tried are skipped (the site may hide or change them after a failed travel).
     // The first attempt waits for the page to load; later ones only briefly, the list is already there.
     let btns = find();
@@ -1003,6 +1040,7 @@ namespace PoeQuickBuy
     for (let t = 0; t < tries && btns.length === 0; t++) { await new Promise(r => setTimeout(r, 250)); btns = find(); }
     if (btns.length === 0) {
       if (P.index > 0) return post({ ok: false, msg: 'Daugiau skelbimų nėra' });
+      if ((P.skip || []).length && document.querySelectorAll('[data-id]').length > 0) return post({ ok: false, allTried: true, msg: 'Visi skelbimai jau bandyti' });
       // Say what the hidden page actually shows, so the cause (challenge page, login, language, empty) is visible.
       const body = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ');
       const labels = [...document.querySelectorAll('button')].filter(b => b.offsetParent !== null)
@@ -1046,7 +1084,8 @@ namespace PoeQuickBuy
     b.setAttribute('data-qb-clicked', '1');
     b.scrollIntoView({ block: 'center' });
     b.click();
-    post({ ok: true, desc });
+    const lr = b.closest('[data-id]');
+    post({ ok: true, desc, id: lr ? lr.getAttribute('data-id') : null });
   } catch (e) {
     post({ ok: false, msg: 'Klaida: ' + e });
   }
