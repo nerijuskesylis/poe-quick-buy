@@ -277,7 +277,7 @@ namespace PoeQuickBuy
         public MainForm()
         {
             Text = $"PoE Quick Buy v{CurrentVersion.Major}.{CurrentVersion.Minor}";
-            Size = new Size(820, 420);
+            Size = new Size(940, 420);
             MinimumSize = new Size(480, 300);
             Font = new Font("Segoe UI", 9f);
             StartPosition = FormStartPosition.CenterScreen;
@@ -307,6 +307,20 @@ namespace PoeQuickBuy
                 using (var f = new LoginForm(env, sel.Url, "PoE Quick Buy – " + sel.Name)) f.ShowDialog(this);
             };
             bar.Controls.Add(view);
+            var logs = new Button { Text = "Log failai", AutoSize = true };
+            logs.Click += (s, e) =>
+            {
+                try
+                {
+                    Directory.CreateDirectory(Paths.Local);
+                    var log = Path.Combine(Paths.Local, "last_travel.txt");
+                    // Open the folder with the log file selected, or just the folder if there is no log yet.
+                    var args = File.Exists(log) ? $"/select,\"{log}\"" : $"\"{Paths.Local}\"";
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", args) { UseShellExecute = true });
+                }
+                catch (Exception ex) { SetStatus("Nepavyko atidaryti aplanko: " + ex.Message, Color.Firebrick); }
+            };
+            bar.Controls.Add(logs);
             bar.Controls.Add(onTop);
             bar.Controls.Add(overlayOnlyInGame);
             bar.Controls.Add(loginState);
