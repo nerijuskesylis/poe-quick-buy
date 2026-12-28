@@ -337,6 +337,14 @@ namespace PoeQuickBuy
             // Keep checking while the app stays open (every 30 min; GitHub allows 60 unauthenticated calls an hour).
             updateTimer.Tick += async (s, e) => await CheckForUpdate();
             updateTimer.Start();
+            // While idle, reopen the trade page every 10 minutes so the site session/checks stay fresh and the
+            // first buy after a long pause does not hit a stale page.
+            keepWarmTimer.Tick += async (s, e) =>
+            {
+                if (!ready || busy) return;
+                try { await GoToTrade(); } catch { }
+            };
+            keepWarmTimer.Start();
             overlayOnlyInGame.CheckedChanged += (s, e) => SaveData();
             overlayTimer.Tick += (s, e) => OverlayVisibilityTick();
             overlayTimer.Start();
@@ -396,6 +404,7 @@ namespace PoeQuickBuy
         readonly Button updateBtn = new() { AutoSize = true, Visible = false, BackColor = Color.FromArgb(255, 220, 120), Margin = new Padding(8, 3, 3, 3) };
         string updateUrl, updateTag;
         readonly System.Windows.Forms.Timer updateTimer = new() { Interval = 30 * 60 * 1000 };
+        readonly System.Windows.Forms.Timer keepWarmTimer = new() { Interval = 10 * 60 * 1000 };
 
         static Version CurrentVersion => typeof(Program).Assembly.GetName().Version ?? new Version(0, 0);
 
@@ -624,7 +633,7 @@ namespace PoeQuickBuy
                     try { e.Response = env.CreateWebResourceResponse(null, 204, "No Content", ""); } catch { }
                 };
                 // Continue as soon as the DOM is ready instead of waiting for every resource of the page.
-                worker.CoreWebView2.DOMContentLoaded += (s, e) => navDone?.TrySetResult(true);
+                worker.CoreWebView2.DOMContentLoaded += (s, e) => { navDone?.TrySetResult(true); docChanged.TrySetResult(true); };
                 worker.CoreWebView2.NavigationCompleted += (s, e) => navDone?.TrySetResult(e.IsSuccess);
                 await GoToTrade();
                 ready = true;
@@ -892,12 +901,29 @@ namespace PoeQuickBuy
             catch { }
         }
 
+        // Set whenever the hidden page gets a new document (navigation, reload, site redirect/check).
+        TaskCompletionSource<bool> docChanged = new();
+
         async Task<JsonElement> RunScript(string script, string paramsJson)
         {
-            pending = new TaskCompletionSource<JsonElement>();
-            await worker.CoreWebView2.ExecuteScriptAsync(script.Replace("__PARAMS__", paramsJson));
-            var done = await Task.WhenAny(pending.Task, Task.Delay(30000));
-            return done == pending.Task ? pending.Task.Result : default;
+            // If the page replaces its document while the script runs, the script dies with it and would never
+            // answer. Run it again on the new document right away instead of waiting out the 30 s timeout.
+            var deadline = DateTime.Now.AddSeconds(30);
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                pending = new TaskCompletionSource<JsonElement>();
+                var dc = docChanged = new TaskCompletionSource<bool>();
+                await worker.CoreWebView2.ExecuteScriptAsync(script.Replace("__PARAMS__", paramsJson));
+                var left = deadline - DateTime.Now;
+                if (left <= TimeSpan.Zero) break;
+                var done = await Task.WhenAny(pending.Task, dc.Task, Task.Delay(left));
+                if (done == pending.Task) return pending.Task.Result;
+                if (done != dc.Task) break;
+                LogNote($"puslapis persikrovė vykdant skriptą, kartoju ({attempt + 1}): {worker.CoreWebView2.Source} | {worker.CoreWebView2.DocumentTitle}");
+                await Task.Delay(300);
+                if (pending.Task.IsCompleted) return pending.Task.Result;
+            }
+            return pending.Task.IsCompleted ? pending.Task.Result : default;
         }
 
         static readonly string[] ClientLogCandidates =
