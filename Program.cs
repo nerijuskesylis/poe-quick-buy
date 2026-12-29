@@ -784,6 +784,8 @@ namespace PoeQuickBuy
                             }
                             var (code, body) = whisperTcs.Task.Result;
                             Mark($"atsakymas {code}");
+                            int retries5xx = 0;
+                        handleCode:
                             if (code >= 200 && code < 300)
                             {
                                 // The site only starts the trip; whether the game actually got there shows up in
@@ -815,6 +817,25 @@ namespace PoeQuickBuy
                                 gone++;
                                 await Task.Delay(400);
                                 continue;
+                            }
+                            // 5xx = the trade/travel server is busy or down for a moment: press the same listing again a few times.
+                            if (code >= 500 && retries5xx < 4 && !stopBuy)
+                            {
+                                retries5xx++;
+                                SetStatus($"{s.Name}: PoE serveris laikinai neatsako (HTTP {code}) – bandau dar kartą ({retries5xx}/4)...", Color.DimGray);
+                                await Task.Delay(2000 * retries5xx);
+                                whisperTcs = new TaskCompletionSource<(int, string)>();
+                                var again = await RunScript(ClickScript, JsonSerializer.Serialize(new Dictionary<string, object> { ["rid"] = ++requestId, ["index"] = index, ["again"] = true }));
+                                if (again.ValueKind != JsonValueKind.Undefined && again.GetProperty("ok").GetBoolean())
+                                {
+                                    var w2 = await Task.WhenAny(whisperTcs.Task, Task.Delay(8000));
+                                    if (w2 == whisperTcs.Task) { (code, body) = whisperTcs.Task.Result; Mark($"pakartota {code}"); goto handleCode; }
+                                }
+                            }
+                            if (code >= 500)
+                            {
+                                SetStatus($"{s.Name}: PoE trade serveris neatsako (HTTP {code}). Tai GGG pusėje – pabandyk po kelių minučių. | {desc}", Color.Firebrick);
+                                return;
                             }
                             SetStatus($"{s.Name}: Kelionė: HTTP {code} {Short(body)} | {desc}", Color.Firebrick);
                             return;
@@ -1061,6 +1082,15 @@ namespace PoeQuickBuy
         && !(P.skip || []).includes((b.closest('[data-id]') || { getAttribute: () => '' }).getAttribute('data-id')));
     // Buttons of listings already tried are skipped (the site may hide or change them after a failed travel).
     // The first attempt waits for the page to load; later ones only briefly, the list is already there.
+    if (P.again) {
+      const prev = document.querySelector('[data-qb-clicked]');
+      if (prev && prev.offsetParent !== null && !prev.disabled) {
+        window.__qbWhisper = '';
+        prev.click();
+        return post({ ok: true, desc: '' });
+      }
+      return post({ ok: false, msg: 'Ankstesnio mygtuko nebėra' });
+    }
     let btns = find();
     const tries = P.index > 0 ? 12 : 100;
     for (let t = 0; t < tries && btns.length === 0; t++) { await new Promise(r => setTimeout(r, 250)); btns = find(); }
